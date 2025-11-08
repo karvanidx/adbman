@@ -1,0 +1,445 @@
+mod adb;
+
+use anyhow::Result;
+use crossterm::{
+    event::{self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEvent, KeyModifiers},
+    execute,
+    terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
+};
+use ratatui::{
+    prelude::*,
+    style::{Styled, Stylize}, // Tambahin `Styled` buat ngebenerin `.style()`
+    widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph, Tabs, Wrap},
+};
+use std::{collections::HashSet, io, time::Duration};
+
+const PAGE_SIZE: usize = 10;
+
+#[derive(Debug, Clone)] // Tambahin Debug buat debugging nanti
+enum ViewMode { All, User, System, Disabled }
+
+#[derive(Clone, Debug)] // Tambahin Debug buat debugging nanti
+enum Action {
+    Uninstall(String),
+    Disable(String),
+    Enable(String),
+    Clear(String),
+    BatchUninstall(Vec<String>),
+    BatchDisable(Vec<String>),
+    BatchEnable(Vec<String>),
+}
+
+#[derive(Clone)]
+enum Popup {
+    Hidden,
+    ActionResult(String),
+    Confirmation { action: Action, selected_yes: bool },
+}
+
+struct App {
+    device_model: String,
+    all_packages: Vec<String>,
+    user_packages: Vec<String>,
+    system_packages: Vec<String>,
+    disabled_packages: Vec<String>,
+    displayed_packages: Vec<String>,
+    view_mode: ViewMode,
+    state: ListState,
+    running: bool,
+    popup: Popup,
+    search_query: String,
+    search_mode: bool,
+    marked_packages: HashSet<String>,
+}
+
+impl App {
+    fn new() -> Result<App> {
+        let mut app = App {
+            device_model: adb::get_device_model()?,
+            all_packages: Vec::new(),
+            user_packages: Vec::new(),
+            system_packages: Vec::new(),
+            disabled_packages: Vec::new(),
+            displayed_packages: Vec::new(),
+            view_mode: ViewMode::User,
+            state: ListState::default(),
+            running: true,
+            popup: Popup::Hidden,
+            search_query: String::new(),
+            search_mode: false,
+            marked_packages: HashSet::new(),
+        };
+        app.refresh_packages()?;
+        Ok(app)
+    }
+
+    fn refresh_packages(&mut self) -> Result<()> {
+        self.all_packages = adb::list_all_packages()?;
+        self.user_packages = adb::list_user_packages()?;
+        self.system_packages = adb::list_system_packages()?;
+        self.disabled_packages = adb::list_disabled_packages()?;
+        
+        self.all_packages.sort_unstable();
+        self.user_packages.sort_unstable();
+        self.system_packages.sort_unstable();
+        self.disabled_packages.sort_unstable();
+
+        self.update_displayed_packages();
+        Ok(())
+    }
+
+    fn update_displayed_packages(&mut self) {
+        let source_list = match self.view_mode {
+            ViewMode::All => &self.all_packages,
+            ViewMode::User => &self.user_packages,
+            ViewMode::System => &self.system_packages,
+            ViewMode::Disabled => &self.disabled_packages,
+        };
+        
+        self.displayed_packages = if self.search_query.is_empty() {
+            source_list.clone()
+        } else {
+            source_list
+                .iter()
+                .filter(|p| p.to_lowercase().contains(&self.search_query.to_lowercase()))
+                .cloned()
+                .collect()
+        };
+        self.reset_selection();
+    }
+
+    fn get_selected_package(&self) -> Option<String> {
+        self.state.selected().and_then(|i| self.displayed_packages.get(i).cloned())
+    }
+    
+    fn reset_selection(&mut self) {
+        let len = self.displayed_packages.len();
+        if len == 0 {
+            self.state.select(None);
+        } else {
+            let current_selection = self.state.selected().unwrap_or(0);
+            if current_selection >= len {
+                self.state.select(Some(0));
+            } else {
+                self.state.select(Some(current_selection));
+            }
+        }
+    }
+
+    fn change_view(&mut self, view_mode: ViewMode) {
+        self.view_mode = view_mode;
+        self.update_displayed_packages();
+    }
+
+    fn toggle_mark_selected(&mut self) {
+        if let Some(package) = self.get_selected_package() {
+            if self.marked_packages.contains(&package) {
+                self.marked_packages.remove(&package);
+            } else {
+                self.marked_packages.insert(package);
+            }
+        }
+    }
+
+    fn next(&mut self) {
+        let len = self.displayed_packages.len();
+        if len == 0 { return; }
+        let i = self.state.selected().map_or(0, |i| if i >= len - 1 { 0 } else { i + 1 });
+        self.state.select(Some(i));
+    }
+
+    fn previous(&mut self) {
+        let len = self.displayed_packages.len();
+        if len == 0 { return; }
+        let i = self.state.selected().map_or(0, |i| if i == 0 { len - 1 } else { i - 1 });
+        self.state.select(Some(i));
+    }
+
+    fn pagedown(&mut self) {
+        let len = self.displayed_packages.len();
+        if len == 0 { return; }
+        let i = self.state.selected().unwrap_or(0);
+        let new_i = (i + PAGE_SIZE).min(len.saturating_sub(1));
+        self.state.select(Some(new_i));
+    }
+
+    fn pageup(&mut self) {
+        if self.displayed_packages.is_empty() { return; }
+        let i = self.state.selected().unwrap_or(0);
+        let new_i = i.saturating_sub(PAGE_SIZE);
+        self.state.select(Some(new_i));
+    }
+}
+
+fn main() -> Result<()> {
+    enable_raw_mode()?;
+    let mut stdout = io::stdout();
+    execute!(stdout, EnterAlternateScreen, EnableMouseCapture)?;
+    let backend = CrosstermBackend::new(stdout);
+    let mut terminal = Terminal::new(backend)?;
+
+    let mut app = App::new()?;
+    let res = run_app(&mut terminal, &mut app);
+
+    disable_raw_mode()?;
+    execute!(terminal.backend_mut(), LeaveAlternateScreen, DisableMouseCapture)?;
+    terminal.show_cursor()?;
+
+    if let Err(err) = res {
+        println!("Error: {:?}", err);
+    }
+
+    Ok(())
+}
+
+fn run_app<B: Backend>(terminal: &mut Terminal<B>, app: &mut App) -> io::Result<()> {
+    while app.running {
+        terminal.draw(|f| ui(f, app))?;
+
+        if !event::poll(Duration::from_millis(250))? { continue; }
+
+        if let Event::Key(key) = event::read()? {
+            handle_keypress(app, key);
+        }
+    }
+    Ok(())
+}
+
+fn handle_keypress(app: &mut App, key: KeyEvent) {
+    match app.popup {
+        Popup::Confirmation { ref mut selected_yes, .. } => {
+            match key.code {
+                KeyCode::Char('y' | 'Y') => {
+                    *selected_yes = true;
+                    handle_action_confirmation(app);
+                },
+                KeyCode::Enter if *selected_yes => handle_action_confirmation(app),
+                KeyCode::Char('n' | 'N') | KeyCode::Esc | KeyCode::Enter => app.popup = Popup::Hidden,
+                KeyCode::Left | KeyCode::Right => *selected_yes = !*selected_yes,
+                _ => {}
+            }
+        }
+        Popup::ActionResult(_) => {
+            app.popup = Popup::Hidden;
+        }
+        Popup::Hidden if app.search_mode => {
+            match key.code {
+                KeyCode::Enter | KeyCode::Esc => app.search_mode = false,
+                KeyCode::Char(c) => {
+                    app.search_query.push(c);
+                    app.update_displayed_packages();
+                }
+                KeyCode::Backspace => {
+                    app.search_query.pop();
+                    app.update_displayed_packages();
+                }
+                _ => {}
+            }
+        }
+        Popup::Hidden => {
+            match key.code {
+                KeyCode::Char('q') => app.running = false,
+                KeyCode::Char('/') => {
+                    app.search_mode = true;
+                    app.search_query.clear();
+                }
+                KeyCode::Down => app.next(),
+                KeyCode::Up => app.previous(),
+                KeyCode::PageDown => app.pagedown(),
+                KeyCode::PageUp => app.pageup(),
+                KeyCode::Char('1') => app.change_view(ViewMode::User),
+                KeyCode::Char('2') => app.change_view(ViewMode::System),
+                KeyCode::Char('3') => app.change_view(ViewMode::Disabled),
+                KeyCode::Char('4') => app.change_view(ViewMode::All),
+                KeyCode::Char(' ') => app.toggle_mark_selected(),
+                KeyCode::Char(c) if key.modifiers == KeyModifiers::SHIFT => {
+                     match c {
+                        'U' => trigger_batch_action(app, Action::BatchUninstall),
+                        'D' => trigger_batch_action(app, Action::BatchDisable),
+                        'E' => trigger_batch_action(app, Action::BatchEnable),
+                        _ => {}
+                    }
+                }
+                KeyCode::Char('u') => trigger_single_action(app, Action::Uninstall),
+                KeyCode::Char('d') => trigger_single_action(app, Action::Disable),
+                KeyCode::Char('e') => trigger_single_action(app, Action::Enable),
+                KeyCode::Char('c') => trigger_single_action(app, Action::Clear),
+                _ => {}
+            }
+        }
+    }
+}
+
+fn trigger_single_action(app: &mut App, action_fn: fn(String) -> Action) {
+    if let Some(pkg) = app.get_selected_package() {
+        app.popup = Popup::Confirmation { action: action_fn(pkg), selected_yes: true };
+    }
+}
+
+fn trigger_batch_action(app: &mut App, action_fn: fn(Vec<String>) -> Action) {
+    if !app.marked_packages.is_empty() {
+        let packages: Vec<String> = app.marked_packages.iter().cloned().collect();
+        app.popup = Popup::Confirmation { action: action_fn(packages), selected_yes: true };
+    }
+}
+
+fn handle_action_confirmation(app: &mut App) {
+    if let Popup::Confirmation { action, .. } = app.popup.clone() {
+        let result = match action {
+            Action::Uninstall(ref pkg) => execute_and_refresh(app, pkg, adb::uninstall_package, "Uninstalled"), // Gunakan `ref` di sini juga
+            Action::Disable(ref pkg) => execute_and_refresh(app, pkg, adb::disable_package, "Disabled"),       // Gunakan `ref` di sini juga
+            Action::Enable(ref pkg) => execute_and_refresh(app, pkg, adb::enable_package, "Enabled"),         // Gunakan `ref` di sini juga
+            Action::Clear(ref pkg) => { // Gunakan `ref` di sini juga
+                match adb::clear_package_data(pkg) { // Pass reference `pkg`
+                    Ok(msg) => format!("Cleared data for {}:\n{}", pkg, msg), // `pkg` tetep bisa dipake buat format
+                    Err(e) => format!("Error clearing data for {}:\n{}", pkg, e), // `pkg` tetep bisa dipake buat format
+                }
+            }
+            Action::BatchUninstall(ref pkgs) => execute_batch_and_refresh(app, pkgs, adb::uninstall_package, "Uninstalled"), // Gunakan `ref` buat ngeborrrow `pkgs`
+            Action::BatchDisable(ref pkgs) => execute_batch_and_refresh(app, pkgs, adb::disable_package, "Disabled"),       // Gunakan `ref` buat ngeborrrow `pkgs`
+            Action::BatchEnable(ref pkgs) => execute_batch_and_refresh(app, pkgs, adb::enable_package, "Enabled"),         // Gunakan `ref` buat ngeborrrow `pkgs`
+        };
+        app.popup = Popup::ActionResult(result);
+        if matches!(action, Action::BatchUninstall(_) | Action::BatchDisable(_) | Action::BatchEnable(_)) {
+            app.marked_packages.clear();
+        }
+    }
+}
+
+fn execute_and_refresh(app: &mut App, pkg: &str, adb_fn: fn(&str) -> Result<String>, action_str: &str) -> String {
+    match adb_fn(pkg) {
+        Ok(msg) => {
+            let _ = app.refresh_packages();
+            format!("{} {}:\n{}", action_str, pkg, msg)
+        }
+        Err(e) => format!("Error {} {}:\n{}", action_str, pkg, e),
+    }
+}
+
+fn execute_batch_and_refresh(app: &mut App, pkgs: &[String], adb_fn: fn(&str) -> Result<String>, action_str: &str) -> String {
+    let mut successes = Vec::new();
+    let mut failures = Vec::new();
+    for pkg in pkgs {
+        match adb_fn(pkg) {
+            Ok(_) => successes.push(pkg.clone()),
+            Err(e) => failures.push(format!("{}: {}", pkg, e)),
+        }
+    }
+    let _ = app.refresh_packages();
+    format!(
+        "Batch {}:\n\nSuccess ({}):\n{}\n\nFailed ({}):\n{}",
+        action_str,
+        successes.len(),
+        successes.join("\n"),
+        failures.len(),
+        failures.join("\n")
+    )
+}
+
+
+fn ui(f: &mut Frame, app: &mut App) {
+    let layout = Layout::default()
+    .constraints([
+        Constraint::Length(3), // Header
+                 Constraint::Min(0),    // Content
+                 Constraint::Length(3), // Footer
+    ])
+    .split(f.area());
+
+    let header = Paragraph::new(format!("Device: {}", app.device_model))
+    .block(Block::default().borders(Borders::ALL).title("Info"));
+    f.render_widget(header, layout[0]);
+
+    let titles = ["1: User", "2: System", "3: Disabled", "4: All"];
+    let index = match app.view_mode {
+        ViewMode::User => 0, ViewMode::System => 1, ViewMode::Disabled => 2, ViewMode::All => 3,
+    };
+    let tabs = Tabs::new(titles).select(index).highlight_style(Style::new().yellow().bold());
+
+    let packages = &app.displayed_packages;
+    let items: Vec<ListItem> = packages
+    .iter()
+    .enumerate()
+    .map(|(i, pkg)| {
+        let prefix = if app.marked_packages.contains(pkg) { "[x]" } else { "[ ]" };
+        ListItem::new(format!("{:<4} {} {}", i + 1, prefix, pkg))
+    })
+    .collect();
+
+    let list_title = format!("Packages ({})", packages.len());
+    let list = List::new(items)
+    .block(Block::default().borders(Borders::ALL).title(list_title))
+    .highlight_style(Style::new().bg(Color::LightGreen).fg(Color::Black))
+    .highlight_symbol(">> ");
+
+    let content_layout = Layout::default()
+    .constraints([Constraint::Length(3), Constraint::Min(0)])
+    .split(layout[1]);
+
+    f.render_widget(tabs, content_layout[0]);
+    f.render_stateful_widget(list, content_layout[1], &mut app.state);
+
+    let footer_text = if app.search_mode {
+        Line::from(vec!["Search: ".into(), app.search_query.as_str().yellow()])
+    } else {
+        "SPC: mark | SHIFT+U/D/E: batch actions | /: search | q: quit".into()
+    };
+    let footer = Paragraph::new(footer_text).block(Block::default().borders(Borders::ALL).title("Help"));
+    f.render_widget(footer, layout[2]);
+
+    if let Popup::Confirmation { action, selected_yes } = &app.popup {
+        // PERBAIKAN DI SINI: hapus semua `ref`
+        let (action_text, item_info) = match action {
+            Action::Uninstall(p) => ("Uninstall", p.clone()),
+            Action::Disable(p) => ("Disable", p.clone()),
+            Action::Enable(p) => ("Enable", p.clone()),
+            Action::Clear(p) => ("Clear data for", p.clone()),
+            Action::BatchUninstall(pkgs) => ("Batch Uninstall", format!("{} packages", pkgs.len())),
+            Action::BatchDisable(pkgs) => ("Batch Disable", format!("{} packages", pkgs.len())),
+            Action::BatchEnable(pkgs) => ("Batch Enable", format!("{} packages", pkgs.len())),
+        };
+        let text = format!("Are you sure you want to {} {}?", action_text, item_info);
+
+        let yes_style = if *selected_yes { Style::new().bg(Color::Green).fg(Color::Black) } else { Style::new() };
+        let no_style = if !*selected_yes { Style::new().bg(Color::Red).fg(Color::Black) } else { Style::new() };
+
+        let buttons = Line::from(vec![
+            " [ Yes ] ".set_style(yes_style),
+                                 " ".into(),
+                                 " [ No ] ".set_style(no_style)
+        ]).alignment(Alignment::Center);
+        let paragraph_text = vec![Line::from(""), text.into(), Line::from(""), buttons];
+        let block = Block::default().title("Confirmation").borders(Borders::ALL);
+        let area = centered_rect(60, 8, f.area());
+        let paragraph = Paragraph::new(paragraph_text).block(block).alignment(Alignment::Center);
+
+        f.render_widget(Clear, area);
+        f.render_widget(paragraph, area);
+
+    } else if let Popup::ActionResult(msg) = &app.popup {
+        let block = Block::default().title("Result").borders(Borders::ALL);
+        let area = centered_rect(60, 40, f.area());
+        let paragraph = Paragraph::new(msg.as_str()).block(block).wrap(Wrap { trim: true });
+        f.render_widget(Clear, area);
+        f.render_widget(paragraph, area);
+    }
+}
+
+fn centered_rect(percent_x: u16, height: u16, r: Rect) -> Rect {
+    let popup_layout = Layout::default()
+        .constraints([
+            Constraint::Min((r.height.saturating_sub(height)) / 2),
+            Constraint::Length(height),
+            Constraint::Min((r.height.saturating_sub(height)) / 2),
+        ])
+        .split(r);
+
+    Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([
+            Constraint::Percentage((100 - percent_x) / 2),
+            Constraint::Percentage(percent_x),
+            Constraint::Percentage((100 - percent_x) / 2),
+        ])
+        .split(popup_layout[1])[1]
+}
